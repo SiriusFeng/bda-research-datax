@@ -14,6 +14,8 @@ public class Key
     public static final String AUTH = "auth";
     // 请求的地址
     public static final String URL = "url";
+    //请求体
+    public static final String REQUEST_BODY = "body";
     // 接口认证帐号
     public static final String USERNAME = "username";
     // 接口认证密码

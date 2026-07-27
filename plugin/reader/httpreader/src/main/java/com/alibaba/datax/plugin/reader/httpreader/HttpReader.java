@@ -25,12 +25,15 @@ import org.apache.http.client.utils.URIBuilder;
 import org.apache.http.conn.ssl.NoopHostnameVerifier;
 import org.apache.http.conn.ssl.SSLConnectionSocketFactory;
 import org.apache.http.conn.ssl.TrustSelfSignedStrategy;
+import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.BasicCredentialsProvider;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClientBuilder;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.http.ssl.SSLContextBuilder;
 import org.apache.http.util.EntityUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.SSLContext;
@@ -51,6 +54,8 @@ import java.util.Map;
 public class HttpReader
         extends Reader
 {
+    private static final Logger log = LoggerFactory.getLogger(HttpReader.class);
+
     public static class Job
             extends Reader.Job
     {
@@ -105,6 +110,7 @@ public class HttpReader
             Map<String, Object> requestParams =
                     readerSliceConfig.getMap(Key.REQUEST_PARAMETERS, new HashMap<>());
             requestParams.forEach((k, v) -> uriBuilder.setParameter(k, v.toString()));
+
         }
 
         @Override
@@ -137,15 +143,17 @@ public class HttpReader
                 }
 
                 String json = EntityUtils.toString(entity, charset);
+
                 JSONArray jsonArray = null;
                 String key = readerSliceConfig.get(Key.RESULT_KEY, null);
                 Object object;
                 if (key != null) {
-                    object = JSON.parseObject(json).get(key);
+                    object = JSONPath.eval(json, key);
                 }
                 else {
                     object = JSON.parse(json);
                 }
+
                 // 需要判断返回的结果仅仅是一条记录还是多条记录，如果是一条记录，则是一个map
                 // 否则是一个array
                 if (object instanceof JSONArray) {
@@ -157,6 +165,7 @@ public class HttpReader
                 }
                 if (jsonArray == null || jsonArray.isEmpty()) {
                     // empty result
+                    log.info("响应数据解析后为空，无数据可发送");
                     return;
                 }
                 List<String> columns = readerSliceConfig.getList(Key.COLUMN, String.class);
@@ -171,10 +180,11 @@ public class HttpReader
                 if (columns.size() == 1 && "*".equals(columns.get(0))) {
                     // 没有给定key的情况下，提取JSON的第一层key作为字段处理
                     columns.remove(0);
-                    for (Object obj: JSONPath.keySet(jsonObject, "/")) {
-                        columns.add(obj.toString());
+                    for (Object obj : jsonObject.keySet()) {
+                        columns.add(String.valueOf(obj));
                     }
                 }
+
                 // first, check key exists or not ?
                 for (String k : columns) {
                     if (!JSONPath.contains(jsonObject, k)) {
@@ -184,17 +194,23 @@ public class HttpReader
                         );
                     }
                 }
+
                 for (int i = 0; i < jsonArray.size(); i++) {
                     jsonObject = jsonArray.getJSONObject(i);
                     record = recordSender.createRecord();
                     for (String k : columns) {
                         Object v = JSONPath.eval(jsonObject, k);
+                        String valStr;
                         if (v == null) {
-                            record.addColumn(new StringColumn(null));
+                            valStr = null;
+                        } else if (v instanceof String) {
+                            // 纯字符串直接取值，不序列化，去除多余双引号
+                            valStr = (String) v;
+                        } else {
+                            // 数字/布尔/嵌套对象再序列化
+                            valStr = JSON.toJSONString(v);
                         }
-                        else {
-                            record.addColumn(new StringColumn(v.toString()));
-                        }
+                        record.addColumn(new StringColumn(valStr));
                     }
                     recordSender.sendToWriter(record);
                 }
@@ -224,6 +240,7 @@ public class HttpReader
                 throws URISyntaxException, IOException
         {
             Map<String, Object> headers = readerSliceConfig.getMap(Key.HEADERS, new HashMap<>());
+
             CloseableHttpClient httpClient;
             CloseableHttpResponse response;
             if ("get".equalsIgnoreCase(method)) {
@@ -240,6 +257,16 @@ public class HttpReader
             else if ("post".equalsIgnoreCase(method)) {
                 HttpPost request = new HttpPost(uriBuilder.build());
                 headers.forEach((k, v) -> request.setHeader(k, v.toString()));
+
+                String requestBody = readerSliceConfig.getString(Key.REQUEST_BODY);
+                HttpEntity requestEntity;
+                if (requestBody != null) {
+                    requestEntity = new StringEntity(requestBody, Charset.forName("UTF-8"));
+                }else{
+                    requestEntity = new StringEntity("{}", Charset.forName("UTF-8"));
+                }
+                request.setEntity(requestEntity);
+
                 httpClient = createCloseableHttpClient();
                 RequestConfig config = RequestConfig.custom()
                         .setProxy(proxy)
