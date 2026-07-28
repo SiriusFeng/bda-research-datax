@@ -34,4 +34,12 @@ public class Key
     public static final String ENCODING = "encoding";
     // 要获取的字段，即json中的key，key值允许包含子路径，比如 info.user.age
     public static final String COLUMN = "column";
+
+    // ========== 新增 preRequest 相关常量 ==========
+    public static final String PRE_REQUEST = "preRequest";
+    public static final String PR_URL = "url";
+    public static final String PR_METHOD = "method";
+    public static final String PR_HEADERS = "headers";
+    public static final String PR_BODY = "body";
+    public static final String EXTRACT = "extract";
 }

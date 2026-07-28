@@ -50,11 +50,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class HttpReader
         extends Reader
 {
     private static final Logger log = LoggerFactory.getLogger(HttpReader.class);
+    // 匹配 ${变量名}
+    private static final Pattern VAR_PATTERN = Pattern.compile("\\$\\{([^}]+)\\}");
 
     public static class Job
             extends Reader.Job
@@ -91,6 +95,8 @@ public class HttpReader
         private String username;
         private String password;
         private String proxyAuth;
+        // 存储preRequest提取的全局变量
+        private Map<String, String> preRequestVariableMap = new HashMap<>();
 
         @Override
         public void init()
@@ -109,7 +115,8 @@ public class HttpReader
 
             Map<String, Object> requestParams =
                     readerSliceConfig.getMap(Key.REQUEST_PARAMETERS, new HashMap<>());
-            requestParams.forEach((k, v) -> uriBuilder.setParameter(k, v.toString()));
+            // 渲染url参数里的变量
+            requestParams.forEach((k, v) -> uriBuilder.setParameter(k, renderVariable(v.toString(), preRequestVariableMap)));
 
         }
 
@@ -122,6 +129,13 @@ public class HttpReader
         @Override
         public void startRead(RecordSender recordSender)
         {
+            // 第一步：执行前置 preRequest，提取token等变量
+            try {
+                executePreRequest();
+            } catch (Exception e) {
+                throw DataXException.asDataXException(HttpReaderErrorCode.ILLEGAL_VALUE, "preRequest前置请求执行失败：" + e.getMessage(), e);
+            }
+
             String method = readerSliceConfig.getString(Key.METHOD, "get");
             CloseableHttpResponse response;
             try {
@@ -223,6 +237,79 @@ public class HttpReader
             }
         }
 
+        // ==================== 新增1：变量渲染工具 ====================
+        private String renderVariable(String source, Map<String, String> vars) {
+            if (source == null || source.isEmpty() || vars == null || vars.isEmpty()) {
+                return source;
+            }
+
+            Matcher matcher = VAR_PATTERN.matcher(source);
+            StringBuffer sb = new StringBuffer();
+            while (matcher.find()) {
+                String varKey = matcher.group(1);
+                String realVal = vars.getOrDefault(varKey, matcher.group(0));
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(realVal));
+            }
+            matcher.appendTail(sb);
+            return sb.toString();
+        }
+
+        // ==================== 新增2：执行preRequest前置登录 ====================
+        private void executePreRequest() throws URISyntaxException, IOException {
+            // 未配置preRequest直接跳过
+            Configuration preConf = readerSliceConfig.getConfiguration(Key.PRE_REQUEST);
+            if (preConf == null) {
+                return;
+            }
+            String prUrl = preConf.getString(Key.PR_URL);
+            String prMethod = preConf.getString(Key.PR_METHOD, "POST");
+            Map<String, Object> prHeadersRaw = preConf.getMap(Key.PR_HEADERS, new HashMap<>());
+            String prBodyRaw = preConf.getString(Key.PR_BODY, null);
+            Map<String, Object> extractRules = preConf.getMap(Key.EXTRACT, new HashMap<>());
+
+            // 渲染前置请求内的变量
+            String renderPrBody = renderVariable(prBodyRaw, preRequestVariableMap);
+            Map<String, String> renderPrHeaders = new HashMap<>();
+            prHeadersRaw.forEach((k, v) -> renderPrHeaders.put(k, renderVariable(v.toString(), preRequestVariableMap)));
+
+            // 发起http请求
+            CloseableHttpClient client = createCloseableHttpClient();
+            CloseableHttpResponse resp;
+            if ("GET".equalsIgnoreCase(prMethod)) {
+                URIBuilder ub = new URIBuilder(prUrl);
+                HttpGet get = new HttpGet(ub.build());
+                renderPrHeaders.forEach(get::setHeader);
+                resp = client.execute(get);
+            } else {
+                HttpPost post = new HttpPost(prUrl);
+                renderPrHeaders.forEach(post::setHeader);
+                StringEntity entity = new StringEntity(renderPrBody == null ? "{}" : renderPrBody, StandardCharsets.UTF_8);
+                post.setEntity(entity);
+                resp = client.execute(post);
+            }
+
+            int statusCode = resp.getStatusLine().getStatusCode();
+            String respText = EntityUtils.toString(resp.getEntity(), StandardCharsets.UTF_8);
+            resp.close();
+            client.close();
+
+            if (statusCode != HttpStatus.SC_OK) {
+                throw new IOException("preRequest接口调用失败，状态码：" + statusCode + " 响应内容：" + respText);
+            }
+            log.info("[preRequest] 接口调用成功");
+
+            // JSONPath提取变量存入缓存
+            for (Map.Entry<String, Object> entry : extractRules.entrySet()) {
+                String varName = entry.getKey();
+                String jsonPath = String.valueOf(entry.getValue());
+                Object val = JSONPath.eval(respText, jsonPath);
+                if (val != null) {
+                    preRequestVariableMap.put(varName, val.toString());
+                } else {
+                    log.warn("[preRequest] 变量 {} 路径 {} 未匹配到数据", varName, jsonPath);
+                }
+            }
+        }
         private void createProxy(Configuration proxyConf)
         {
             String host = proxyConf.getString(Key.HOST);
@@ -239,13 +326,17 @@ public class HttpReader
         private CloseableHttpResponse createCloseableHttpResponse(String method)
                 throws URISyntaxException, IOException
         {
-            Map<String, Object> headers = readerSliceConfig.getMap(Key.HEADERS, new HashMap<>());
+            Map<String, Object> headersRaw = readerSliceConfig.getMap(Key.HEADERS, new HashMap<>());
+            // 渲染header里的${xxx}变量
+            Map<String, String> renderHeaders = new HashMap<>();
+            headersRaw .forEach((k, v) -> renderHeaders.put(k, renderVariable(v.toString(), preRequestVariableMap)));
+
 
             CloseableHttpClient httpClient;
             CloseableHttpResponse response;
             if ("get".equalsIgnoreCase(method)) {
                 HttpGet request = new HttpGet(uriBuilder.build());
-                headers.forEach((k, v) -> request.setHeader(k, v.toString()));
+                renderHeaders.forEach(request::setHeader);
                 httpClient = createCloseableHttpClient();
 
                 RequestConfig config = RequestConfig.custom()
@@ -256,12 +347,14 @@ public class HttpReader
             }
             else if ("post".equalsIgnoreCase(method)) {
                 HttpPost request = new HttpPost(uriBuilder.build());
-                headers.forEach((k, v) -> request.setHeader(k, v.toString()));
+                renderHeaders.forEach(request::setHeader);
+                // 渲染body变量
+                String requestBodyRaw = readerSliceConfig.getString(Key.REQUEST_BODY);
+                String renderBody = renderVariable(requestBodyRaw, preRequestVariableMap);
 
-                String requestBody = readerSliceConfig.getString(Key.REQUEST_BODY);
                 HttpEntity requestEntity;
-                if (requestBody != null) {
-                    requestEntity = new StringEntity(requestBody, Charset.forName("UTF-8"));
+                if (renderBody != null) {
+                    requestEntity = new StringEntity(renderBody, Charset.forName("UTF-8"));
                 }else{
                     requestEntity = new StringEntity("{}", Charset.forName("UTF-8"));
                 }
