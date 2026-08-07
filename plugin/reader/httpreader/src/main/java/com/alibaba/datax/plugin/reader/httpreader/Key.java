@@ -35,11 +35,27 @@ public class Key
     // 要获取的字段，即json中的key，key值允许包含子路径，比如 info.user.age
     public static final String COLUMN = "column";
 
+    // 字段类型，是扁平化还是嵌套类型
+    public static final String COLUMN_TYPE = "columnType";
+
     // ========== 新增 preRequest 相关常量 ==========
+    // 前置请求
     public static final String PRE_REQUEST = "preRequest";
+    // 前置请求URL
     public static final String PR_URL = "url";
+    // 前置请求方法，仅支持get，post两种模式
     public static final String PR_METHOD = "method";
+    // 前置请求头信息
     public static final String PR_HEADERS = "headers";
+    // 前置请求体参数
     public static final String PR_BODY = "body";
+    // 前置请求查询参数
+    public static final String PR_QUERY = "query";
+    // 前置请求提取字段
     public static final String EXTRACT = "extract";
+
+    // 前置请求签名规则
+    public static final String PR_SIGN_RULE = "signature";
+    // 前置请求签名密钥
+    public static final String PR_SECRET_KEY = "secretKey";
 }
