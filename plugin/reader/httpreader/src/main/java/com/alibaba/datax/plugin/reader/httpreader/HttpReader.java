@@ -11,6 +11,8 @@ import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
 import com.alibaba.fastjson.JSONPath;
 import org.apache.commons.codec.binary.Base64;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.time.DateFormatUtils;
 import org.apache.http.HttpEntity;
 import org.apache.http.HttpHost;
 import org.apache.http.HttpStatus;
@@ -178,6 +180,7 @@ public class HttpReader
                     jsonArray = new JSONArray();
                     jsonArray.add(object);
                 }
+
                 if (jsonArray == null || jsonArray.isEmpty()) {
                     // empty result
                     log.info("响应数据解析后为空，无数据可发送");
@@ -226,6 +229,8 @@ public class HttpReader
                 }
 
                 // 首先检查所有字段是否存在
+                /*log.info("字段列表：{}", jsonPathList);
+                log.info("jsonObject：{}", jsonObject);
                 for (String k : jsonPathList) {
                     if (!JSONPath.contains(jsonObject, k)) {
                         throw DataXException.asDataXException(
@@ -233,13 +238,32 @@ public class HttpReader
                                 "您尝试从结果中获取key为 '" + k + "'的结果，但实际结果中不存在该key值"
                         );
                     }
+                }*/
+
+                //预处理：去除jsonPath开头的 "$."，因为jsonObject已经是单条记录对象
+                List<String> fixedJsonPathList = new ArrayList<>();
+                for(String path : jsonPathList){
+                    if(path.startsWith("$.")){
+                        fixedJsonPathList.add(path.substring(2));
+                    }else{
+                        fixedJsonPathList.add(path);
+                    }
                 }
 
                 for (int i = 0; i < jsonArray.size(); i++) {
                     jsonObject = jsonArray.getJSONObject(i);
                     record = recordSender.createRecord();
-                    for (String k : jsonPathList) {
-                        Object v = JSONPath.eval(jsonObject, k);
+                    //for (String k : jsonPathList) {
+                    for (String k : fixedJsonPathList) {
+                        //Object v = JSONPath.eval(jsonObject, k);
+                        Object v;
+                        try {
+                            v = JSONPath.eval(jsonObject, k);
+                        } catch (Exception e) {
+                            // key不存在 /解析异常，直接赋值null
+                            v = null;
+                        }
+
                         String valStr;
                         if (v == null) {
                             valStr = null;
@@ -288,15 +312,19 @@ public class HttpReader
             if (preConf == null) {
                 return;
             }
-            System.out.println("前置请求配置：" + preConf.toJSON());
             String prUrl = preConf.getString(Key.PR_URL);
             String prMethod = preConf.getString(Key.PR_METHOD, "POST");
-            Map<String, Object> prHeadersRaw = preConf.getMap(Key.PR_HEADERS, new HashMap<>());
-            String prBodyRaw = preConf.getString(Key.PR_BODY, null);
             Map<String, Object> extractRules = preConf.getMap(Key.EXTRACT, new HashMap<>());
 
+            Map<String, Object> prHeadersRaw = preConf.getMap(Key.PR_HEADERS, new HashMap<>());
+            formatQueryParams(prHeadersRaw);
+
+            Map<String, Object> prBodyMap = preConf.getMap(Key.PR_BODY, new HashMap<>());
+            formatQueryParams(prBodyMap);
+            String prBodyRaw = JSON.toJSONString(prBodyMap);
             // 渲染前置请求体内的变量
             String renderPrBody = renderVariable(prBodyRaw, preRequestVariableMap);
+
             // 渲染前置请求头内的变量
             Map<String, String> renderPrHeaders = new HashMap<>();
             prHeadersRaw.forEach((k, v) -> renderPrHeaders.put(k, renderVariable(v.toString(), preRequestVariableMap)));
@@ -307,23 +335,17 @@ public class HttpReader
             Map<String, Object> prQueryParams =
                     preConf.getMap(Key.PR_QUERY, new HashMap<>());
 
+            formatQueryParams(prQueryParams);
+
             String prSignRule = (String) prQueryParams.getOrDefault(Key.PR_SIGN_RULE, null);
             String prSecretKey = (String) prQueryParams.getOrDefault(Key.PR_SECRET_KEY, null);
-            System.out.println("prSignRule: " + prSignRule);
-            System.out.println("prSecretKey: " + prSecretKey);
-            System.out.println("prQueryParams: " + prQueryParams);
             if (prSignRule != null && prSecretKey != null && !prQueryParams.isEmpty()) {
                 String signature = genSignature(prSignRule, prSecretKey, prQueryParams);
                 prQueryParams.put("signature", signature);
             }
 
-
-            System.out.println("prQueryParams: " + prQueryParams);
             // 渲染url参数里的变量
             prQueryParams.forEach((k, v) -> preRequestUrlBuilder.setParameter(k, renderVariable(v.toString(), preRequestVariableMap)));
-
-            System.out.println("前置请求url：" + preRequestUrlBuilder.build());
-
 
             // 发起http请求
             CloseableHttpClient client = createCloseableHttpClient();
@@ -331,11 +353,8 @@ public class HttpReader
             if ("GET".equalsIgnoreCase(prMethod)) {
                 //URIBuilder ub = new URIBuilder(prUrl);
                 // 复用已经拼接好带全部参数的preRequestUrlBuilder
-                System.out.println("发送get请求：" + preRequestUrlBuilder.build());
                 HttpGet get = new HttpGet(preRequestUrlBuilder.build());
                 renderPrHeaders.forEach(get::setHeader);
-                System.out.println("renderPrHeaders：" + renderPrHeaders);
-                System.out.println("get请求：" + get);
                 resp = client.execute(get);
             } else {
                 HttpPost post = new HttpPost(prUrl);
@@ -354,7 +373,6 @@ public class HttpReader
                 throw new IOException("preRequest接口调用失败，状态码：" + statusCode + " 响应内容：" + respText);
             }
             log.info("[preRequest] 接口调用成功");
-            System.out.println("[preRequest] 响应内容：" + respText);
 
             // JSONPath提取变量存入缓存
             for (Map.Entry<String, Object> entry : extractRules.entrySet()) {
@@ -388,7 +406,6 @@ public class HttpReader
             // 渲染header里的${xxx}变量
             Map<String, String> renderHeaders = new HashMap<>();
             headersRaw .forEach((k, v) -> renderHeaders.put(k, renderVariable(v.toString(), preRequestVariableMap)));
-
 
             CloseableHttpClient httpClient;
             CloseableHttpResponse response;
@@ -492,11 +509,35 @@ public class HttpReader
             }
         }
 
+        public void formatQueryParams(Map<String, Object> queryParams){
+            if(queryParams == null || queryParams.isEmpty()){
+                return;
+            }
+
+            if (queryParams.containsKey(Key.PR_NONCE) && queryParams.get(Key.PR_NONCE) != null) {
+                queryParams.put(Key.PR_NONCE, UUID.randomUUID().toString());
+            }
+
+            if(queryParams.containsKey("timestamp")
+                    && queryParams.get("timestamp") != null){
+                if("${__timestamp__}".equals(queryParams.get("timestamp"))){
+                    queryParams.put("timestamp", String.valueOf(System.currentTimeMillis()));
+                } else if("${__datetime__}".equals(queryParams.get("timestamp"))){
+                    queryParams.put("timestamp", DateFormatUtils.format(System.currentTimeMillis(), "yyyy-MM-dd HH:mm:ss"));
+                } else if("${__date__}".equals(queryParams.get("timestamp"))){
+                    queryParams.put("timestamp", DateFormatUtils.format(System.currentTimeMillis(), "yyyy-MM-dd"));
+                }
+            }
+
+        }
+
+        public String formatTimestamp(String timestamp){
+            if(StringUtils.isNotEmpty(timestamp)){
+                return timestamp.replace("%", " ");
+            }
+            return timestamp;
+        }
         public String genSignature(String signRule, String secretKey, Map<String, Object> queryParams){
-            System.out.println("开始生成签名...");
-            System.out.println("签名规则: " + signRule);
-            System.out.println("请求参数: " + queryParams);
-            System.out.println("secretKey: " + secretKey);
             String signature = null;
 
             // 用友获取token的请求参数中只保留appKey、 timestamp、signature
@@ -504,11 +545,6 @@ public class HttpReader
                 try {
 
                     queryParams.remove("secretKey");
-                    if(queryParams.containsKey("timestamp")
-                            && queryParams.get("timestamp") != null
-                            && "${__timestamp__}".equals(queryParams.get("timestamp"))){
-                        queryParams.put("timestamp", String.valueOf(System.currentTimeMillis()));
-                    }
 
                     TreeMap<String, Object> sortedParamMap = new TreeMap<>();
                     for(Map.Entry<String, Object> entry : queryParams.entrySet()){
@@ -523,7 +559,6 @@ public class HttpReader
                     for(Map.Entry<String, Object> entry : sortedParamMap.entrySet()){
                         sb.append(entry.getKey()).append(entry.getValue());
                     }
-                    System.out.println("待签名字符串: " + sb.toString());
 
                     // 1、HMAC-SHA256计算签名
                     Mac mac = Mac.getInstance("HmacSHA256");
@@ -540,7 +575,6 @@ public class HttpReader
                     throw new RuntimeException(e);
                 }
             }
-            System.out.println("签名结果: " + signature);
             return signature;
         }
     }

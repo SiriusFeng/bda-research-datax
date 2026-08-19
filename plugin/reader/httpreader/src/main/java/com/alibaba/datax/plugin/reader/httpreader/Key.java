@@ -58,4 +58,7 @@ public class Key
     public static final String PR_SIGN_RULE = "signature";
     // 前置请求签名密钥
     public static final String PR_SECRET_KEY = "secretKey";
+
+    // 前置请求随机防重字符串
+    public static final String PR_NONCE = "nonce";
 }
