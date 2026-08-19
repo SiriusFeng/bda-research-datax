@@ -10,6 +10,7 @@ import com.alibaba.datax.common.util.RetryUtil;
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONObject;
 import com.alibaba.fastjson.TypeReference;
+import com.alibaba.fastjson.serializer.SerializerFeature;
 import io.searchbox.client.JestResult;
 import io.searchbox.core.Bulk;
 import io.searchbox.core.BulkResult;
@@ -69,7 +70,6 @@ public class ESWriter
             String settings = JSON.toJSONString(
                     Key.getSettings(conf)
             );
-            log.info("index:[{}], type:[{}], mappings:[{}]", indexName, typeName, mappings);
 
             try {
                 boolean isIndicesExists = esClient.indicesExists(indexName);
@@ -169,8 +169,6 @@ public class ESWriter
             }
 
             conf.set(WRITE_COLUMNS, JSON.toJSONString(columnList));
-
-            log.info(JSON.toJSONString(columnList));
 
             Map<String, Object> rootMappings = new HashMap<>();
             Map<String, Object> typeMappings = new HashMap<>();
@@ -280,6 +278,7 @@ public class ESWriter
         @Override
         public void startWrite(RecordReceiver recordReceiver)
         {
+            log.info("开始写入数据, index [{}], type [{}]", index, type);
             List<Record> writerBuffer = new ArrayList<>(this.batchSize);
             Record record;
             long total = 0;
@@ -397,7 +396,17 @@ public class ESWriter
                             case NESTED:
                             case OBJECT:
                             case GEO_SHAPE:
-                                data.put(columnName, JSON.parse(column.asString()));
+                                String rawStr = column.asString();
+                                Object obj;
+                                if(rawStr == null){
+                                    obj = new ArrayList<>();
+                                }else{
+                                    obj = JSON.parse(rawStr);
+                                    if(obj == null){
+                                        obj = new ArrayList<>();
+                                    }
+                                }
+                                data.put(columnName, obj);
                                 break;
                             default:
                                 getTaskPluginCollector().collectDirtyRecord(record, "类型错误:不支持的类型:" + columnType + " " + columnName);
@@ -405,12 +414,16 @@ public class ESWriter
                     }
                 }
 
+                // 手动序列化，开启WriteMapNullValue，保留map中value=null的key
+                String docJson = JSON.toJSONString(data, SerializerFeature.WriteMapNullValue);
                 if (id == null) {
                     //id = UUID.randomUUID().toString()
-                    bulkaction.addAction(new Index.Builder(data).build());
+                    //bulkaction.addAction(new Index.Builder(data).build());
+                    bulkaction.addAction(new Index.Builder(docJson).build());
                 }
                 else {
-                    bulkaction.addAction(new Index.Builder(data).id(id).build());
+                    //bulkaction.addAction(new Index.Builder(data).id(id).build());
+                    bulkaction.addAction(new Index.Builder(docJson).id(id).build());
                 }
             }
 
