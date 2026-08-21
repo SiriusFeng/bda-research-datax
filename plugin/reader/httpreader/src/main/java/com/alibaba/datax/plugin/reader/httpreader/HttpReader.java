@@ -92,6 +92,35 @@ public class HttpReader
     public static class Task
             extends Reader.Task
     {
+        //===== 全局停止标记，当writer发送记录异常时，终止分页循环
+        private volatile boolean stopPaging = false;
+
+        //===== 分页配置实体 =====
+        private static final class PageConfig
+        {
+            final String sizeKey;
+            final String indexKey;
+            final int initialSize;
+            final int initialIndex;
+
+            PageConfig(String sizeKey, String indexKey, int initialSize, int initialIndex)
+            {
+                this.sizeKey = sizeKey;
+                this.indexKey = indexKey;
+                this.initialSize = initialSize;
+                this.initialIndex = initialIndex;
+            }
+
+            static PageConfig defaultConfig()
+            {
+                return new PageConfig(Key.PAGE_SIZE, Key.PAGE_INDEX, 50, 1);
+            }
+        }
+
+        //分页默认值
+        private static final int DEFAULT_PAGE_INDEX = 1;
+        private static final int DEFAULT_PAGE_SIZE = 50;
+
         private Configuration readerSliceConfig = null;
         private URIBuilder uriBuilder;
         private HttpHost proxy;
@@ -100,6 +129,10 @@ public class HttpReader
         private String proxyAuth;
         // 存储preRequest提取的全局变量
         private Map<String, String> preRequestVariableMap = new HashMap<>();
+
+        //==== 分页查询参数map =====
+        // 区分原有uriBuilder的url查询参数；POST场景分页参数放到requestBody中
+        private Map<String,Object> pageQueryParamMap = new HashMap<>();
 
         @Override
         public void init()
@@ -139,9 +172,109 @@ public class HttpReader
                 throw DataXException.asDataXException(HttpReaderErrorCode.ILLEGAL_VALUE, "preRequest前置请求执行失败：" + e.getMessage(), e);
             }
 
+            // ======== 分页判断逻辑 =========
+            boolean isPage = readerSliceConfig.getBool(Key.IS_PAGE, false);
+            if(isPage){
+                processPagedRequest(recordSender);
+            }else{
+                //原有单次读取逻辑
+                getRecords(recordSender);
+            }
+
+        }
+
+        /**
+         * 分页循环主逻辑
+         */
+        private void processPagedRequest(RecordSender recordSender)
+        {
+            PageConfig pageConfig = getPageConfig();
+            int pageSize = pageConfig.initialSize;
+            int pageIndex = pageConfig.initialIndex;
+
+            while(!Thread.currentThread().isInterrupted() && !stopPaging){ //增加线程中断检测
+                //设置当前页号、页大小
+                pageQueryParamMap.put(pageConfig.sizeKey, pageSize);
+                pageQueryParamMap.put(pageConfig.indexKey, pageIndex);
+
+                log.info("分页请求，pageIndex={},pageSize={}",pageIndex,pageSize);
+                int realPageCount;
+                try {
+                    realPageCount = getRecords(recordSender);
+                }catch (Exception e){
+                    log.error("分页读取或者发送记录发生异常，终止分页采集",e);
+                    stopPaging = true;
+                    break;
+                }
+
+                //终止条件：本页返回行数 < pageSize，代表没有更多数据
+                if(realPageCount < pageSize){
+                    log.info("分页读取结束，本页返回{}，小于pageSize{}，退出分页循环",realPageCount,pageSize);
+                    break;
+                }
+
+                // sleep保护接口
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    log.warn("分页循环被中断，停止读取后续页面");
+                    stopPaging = true;
+                    break;
+                }
+
+                pageIndex ++;
+            }
+            if(stopPaging){
+                log.warn("检测到停止标记，分页采集提前终止");
+            }
+        }
+
+        /**
+         * 解析pageParams配置，适配DataX Configuration
+         */
+        private PageConfig getPageConfig()
+        {
+            Configuration pageParamsConf = readerSliceConfig.getConfiguration(Key.PAGE_PARAMS);
+            if(pageParamsConf == null){
+                return PageConfig.defaultConfig();
+            }
+            Map<String,Object> indexConfigMap;
+            Object indexObj = pageParamsConf.get(Key.PAGE_INDEX);
+            if(indexObj instanceof Map){
+                indexConfigMap = (Map<String, Object>) indexObj;
+            }else{
+                indexConfigMap = new HashMap<>();
+            }
+
+            Map<String,Object> sizeConfigMap;
+            Object sizeObj = pageParamsConf.get(Key.PAGE_SIZE);
+            if(sizeObj instanceof Map){
+                sizeConfigMap = (Map<String, Object>) sizeObj;
+            }else{
+                sizeConfigMap = new HashMap<>();
+            }
+
+            String sizeKey = (String)sizeConfigMap.getOrDefault("key",Key.PAGE_SIZE);
+            String indexKey = (String)indexConfigMap.getOrDefault("key",Key.PAGE_INDEX);
+            int initSize = Integer.parseInt(sizeConfigMap.getOrDefault("value",DEFAULT_PAGE_SIZE).toString());
+            int initIndex = Integer.parseInt(indexConfigMap.getOrDefault("value",DEFAULT_PAGE_INDEX).toString());
+
+            return new PageConfig(sizeKey,indexKey,initSize,initIndex);
+        }
+
+
+        public int getRecords(RecordSender recordSender) {
             String method = readerSliceConfig.getString(Key.METHOD, "get");
             CloseableHttpResponse response;
             try {
+
+                //===== 分页参数合并到请求参数中！！=====
+                // 这里区分GET和POST：
+                // GET：把pageQueryParamMap放入uriBuilder参数；
+                // POST：把分页参数合并进requestBody；
+                mergePageParams(method);
+
                 response = createCloseableHttpResponse(method);
                 StatusLine statusLine = response.getStatusLine();
                 if (statusLine.getStatusCode() != HttpStatus.SC_OK) {
@@ -184,7 +317,7 @@ public class HttpReader
                 if (jsonArray == null || jsonArray.isEmpty()) {
                     // empty result
                     log.info("响应数据解析后为空，无数据可发送");
-                    return;
+                    return 0;
                 }
 
                 // 1. 先取出column原始List（元素可能是String / Map）
@@ -278,14 +411,36 @@ public class HttpReader
                     }
                     recordSender.sendToWriter(record);
                 }
-            }
-
-            catch (URISyntaxException | IOException e) {
+                //返回本页行数
+                return jsonArray.size();
+            } catch (URISyntaxException | IOException e) {
                 throw DataXException.asDataXException(
                         HttpReaderErrorCode.ILLEGAL_VALUE, e.getMessage()
                 );
             }
         }
+
+        /**
+         * 将分页参数合并到请求；GET放url参数；POST放到body；
+         */
+        private void mergePageParams(String method) throws URISyntaxException
+        {
+            if(pageQueryParamMap == null || pageQueryParamMap.isEmpty()){
+                return;
+            }
+            if("GET".equalsIgnoreCase(method)){
+                for(Map.Entry<String,Object> entry : pageQueryParamMap.entrySet()){
+                    uriBuilder.setParameter(entry.getKey(), entry.getValue().toString());
+                }
+            }
+            //POST场景：分页参数会在createCloseableHttpResponse内部渲染body变量时合并；
+            //注意：原有renderVariable支持变量渲染，这里我们把分页参数放到preRequestVariableMap，让原有变量渲染逻辑接管
+            //技巧：利用你原有代码的 ${xxx}变量渲染能力，把分页参数放入preRequestVariableMap；
+            /*for(Map.Entry<String,Object> entry : pageQueryParamMap.entrySet()){
+                preRequestVariableMap.put(entry.getKey(), entry.getValue().toString());
+            }*/
+        }
+
 
         // ==================== 新增1：变量渲染工具 ====================
         private String renderVariable(String source, Map<String, String> vars) {
@@ -427,12 +582,27 @@ public class HttpReader
                 String requestBodyRaw = readerSliceConfig.getString(Key.REQUEST_BODY);
                 String renderBody = renderVariable(requestBodyRaw, preRequestVariableMap);
 
-                HttpEntity requestEntity;
-                if (renderBody != null) {
-                    requestEntity = new StringEntity(renderBody, Charset.forName("UTF-8"));
-                }else{
-                    requestEntity = new StringEntity("{}", Charset.forName("UTF-8"));
+                JSONObject bodyJson;
+                if (renderBody != null && renderBody.trim().length() > 0) {
+                    // 将渲染后的字符串解析为JSONObject
+                    bodyJson = JSON.parseObject(renderBody);
+                } else {
+                    // 没有配置body，空对象
+                    bodyJson = new JSONObject();
                 }
+
+                // =========核心：自动合并分页参数到body根节点 =========
+                if(pageQueryParamMap != null && !pageQueryParamMap.isEmpty()){
+                    for(Map.Entry<String,Object> entry : pageQueryParamMap.entrySet()){
+                        //分页参数覆盖原有body中同key的值
+                        bodyJson.put(entry.getKey(), entry.getValue());
+                    }
+                    log.debug("已自动合并分页参数到post body:{}", JSON.toJSONString(pageQueryParamMap));
+                }
+
+                //重新序列化为json字符串
+                String finalBodyStr = JSON.toJSONString(bodyJson);
+                HttpEntity requestEntity = new StringEntity(finalBodyStr, Charset.forName("UTF-8"));
                 request.setEntity(requestEntity);
 
                 httpClient = createCloseableHttpClient();
@@ -441,6 +611,7 @@ public class HttpReader
                         .build();
                 request.setConfig(config);
                 response = httpClient.execute(request);
+
             }
             else {
                 throw DataXException.asDataXException(

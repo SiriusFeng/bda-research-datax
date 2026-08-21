@@ -61,4 +61,10 @@ public class Key
 
     // 前置请求随机防重字符串
     public static final String PR_NONCE = "nonce";
+
+    //===== 分页相关常量 =====
+    public static final String IS_PAGE = "isPage";
+    public static final String PAGE_PARAMS = "pageParams";
+    public static final String PAGE_SIZE = "pageSize";
+    public static final String PAGE_INDEX = "pageIndex";
 }
