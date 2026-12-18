@@ -38,20 +38,24 @@ import org.apache.http.util.EntityUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.crypto.Cipher;
 import javax.crypto.Mac;
+import javax.crypto.spec.OAEPParameterSpec;
+import javax.crypto.spec.PSource;
 import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.SSLContext;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyManagementException;
-import java.security.KeyStoreException;
-import java.security.NoSuchAlgorithmException;
+import java.security.*;
+import java.security.spec.MGF1ParameterSpec;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -460,7 +464,7 @@ public class HttpReader
         }
 
         // ==================== 新增2：执行preRequest前置登录 ====================
-        private void executePreRequest() throws URISyntaxException, IOException {
+        private void executePreRequest() throws Exception {
             System.out.println("开始执行前置请求");
             // 未配置preRequest直接跳过
             Configuration preConf = readerSliceConfig.getConfiguration(Key.PRE_REQUEST);
@@ -494,10 +498,26 @@ public class HttpReader
 
             String prSignRule = (String) prQueryParams.getOrDefault(Key.PR_SIGN_RULE, null);
             String prSecretKey = (String) prQueryParams.getOrDefault(Key.PR_SECRET_KEY, null);
-            if (prSignRule != null && prSecretKey != null && !prQueryParams.isEmpty()) {
+            // 不配 secretKey 时，用 client_secret 的明文作为签名密钥
+            if (StringUtils.isEmpty(prSecretKey)) {
+                prSecretKey = getStringValue(prQueryParams, "client_secret");
+            }
+            // pubKey 在 genSignature 内会被 remove，这里先取出来（加密阶段还要用）
+            String prPubKey = getStringValue(prQueryParams, "pubKey");
+
+            if (prSignRule != null && StringUtils.isNotEmpty(prSecretKey) && !prQueryParams.isEmpty()) {
                 String signature = genSignature(prSignRule, prSecretKey, prQueryParams);
                 prQueryParams.put("signature", signature);
             }
+
+            // 用友高级版：签名用明文，发送用密文（对应 Test.java 第 16 行）
+            if ("用友高级版".equals(prSignRule) && StringUtils.isNotEmpty(prSecretKey)) {
+                if (StringUtils.isEmpty(prPubKey)) {
+                    throw new IOException("用友高级版需要在查询参数中配置 pubKey");
+                }
+                prQueryParams.put("client_secret", pubEncrypt(prPubKey, prSecretKey));
+            }
+
 
             // 渲染url参数里的变量
             prQueryParams.forEach((k, v) -> preRequestUrlBuilder.setParameter(k, renderVariable(v.toString(), preRequestVariableMap)));
@@ -512,7 +532,7 @@ public class HttpReader
                 renderPrHeaders.forEach(get::setHeader);
                 resp = client.execute(get);
             } else {
-                HttpPost post = new HttpPost(prUrl);
+                HttpPost post = new HttpPost(preRequestUrlBuilder.build());
                 renderPrHeaders.forEach(post::setHeader);
                 StringEntity entity = new StringEntity(renderPrBody == null ? "{}" : renderPrBody, StandardCharsets.UTF_8);
                 post.setEntity(entity);
@@ -577,24 +597,20 @@ public class HttpReader
             }
             else if ("post".equalsIgnoreCase(method)) {
                 HttpPost request = new HttpPost(uriBuilder.build());
-                renderHeaders.forEach(request::setHeader);
                 // 渲染body变量
                 String requestBodyRaw = readerSliceConfig.getString(Key.REQUEST_BODY);
                 String renderBody = renderVariable(requestBodyRaw, preRequestVariableMap);
 
                 JSONObject bodyJson;
                 if (renderBody != null && renderBody.trim().length() > 0) {
-                    // 将渲染后的字符串解析为JSONObject
                     bodyJson = JSON.parseObject(renderBody);
                 } else {
-                    // 没有配置body，空对象
                     bodyJson = new JSONObject();
                 }
 
                 // =========核心：自动合并分页参数到body根节点 =========
-                if(pageQueryParamMap != null && !pageQueryParamMap.isEmpty()){
-                    for(Map.Entry<String,Object> entry : pageQueryParamMap.entrySet()){
-                        //分页参数覆盖原有body中同key的值
+                if (pageQueryParamMap != null && !pageQueryParamMap.isEmpty()) {
+                    for (Map.Entry<String, Object> entry : pageQueryParamMap.entrySet()) {
                         bodyJson.put(entry.getKey(), entry.getValue());
                     }
                     log.debug("已自动合并分页参数到post body:{}", JSON.toJSONString(pageQueryParamMap));
@@ -602,8 +618,27 @@ public class HttpReader
 
                 //重新序列化为json字符串
                 String finalBodyStr = JSON.toJSONString(bodyJson);
+
+                // 用友高级版：signature = SHA256(client_id + 实际发送的body + pubKey, pubKey)，放在header
+                if ("用友高级版".equals(renderHeaders.get("signature"))) {
+                    String clientId = renderHeaders.get("client_id");
+                    String pubKey = renderHeaders.get("pubKey");
+                    if (StringUtils.isEmpty(clientId) || StringUtils.isEmpty(pubKey)) {
+                        throw new IOException("用友高级版业务签名需要在 headers 中配置 client_id 和 pubKey");
+                    }
+                    try {
+                        renderHeaders.put("signature", sha256WithSalt(clientId + finalBodyStr + pubKey, pubKey));
+                    } catch (Exception e) {
+                        throw new IOException("用友高级版业务签名失败：" + e.getMessage(), e);
+                    }
+                    // 公钥只参与签名，不随请求发送
+                    renderHeaders.remove("pubKey");
+                }
+
                 HttpEntity requestEntity = new StringEntity(finalBodyStr, Charset.forName("UTF-8"));
                 request.setEntity(requestEntity);
+
+                renderHeaders.forEach(request::setHeader);
 
                 httpClient = createCloseableHttpClient();
                 RequestConfig config = RequestConfig.custom()
@@ -611,7 +646,6 @@ public class HttpReader
                         .build();
                 request.setConfig(config);
                 response = httpClient.execute(request);
-
             }
             else {
                 throw DataXException.asDataXException(
@@ -745,8 +779,87 @@ public class HttpReader
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
+            }else if("用友高级版".equals(signRule)){
+                // 用友 BIP 高级版(NCCloud)：signature = SHA256(clientId + clientSecret + pubKey + salt(pubKey))
+                try {
+                    String clientId = getStringValue(queryParams, "client_id");
+                    if (StringUtils.isEmpty(clientId)) {
+                        clientId = getStringValue(queryParams, "appKey");   // 兼容用 appKey 配 client_id 的写法
+                    }
+                    String clientSecret = StringUtils.isNotEmpty(secretKey)
+                            ? secretKey
+                            : getStringValue(queryParams, "client_secret");
+                    String pubKey = getStringValue(queryParams, "pubKey");
+
+                    if (StringUtils.isEmpty(clientId) || StringUtils.isEmpty(clientSecret) || StringUtils.isEmpty(pubKey)) {
+                        throw new IllegalArgumentException("用友高级版签名缺少 client_id/client_secret/pubKey");
+                    }
+
+                    signature = sha256WithSalt(clientId + clientSecret + pubKey, pubKey);
+
+                    // 本地密钥只参与签名，不随请求发送（与旗舰版 remove secretKey 保持一致）
+                    queryParams.remove("secretKey");
+                    queryParams.remove("clientSecret");
+                    queryParams.remove("pubKey");
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
             }
             return signature;
         }
+
+        private String getStringValue(Map<String, Object> map, String key) {
+            Object v = map == null ? null : map.get(key);
+            return v == null ? null : String.valueOf(v);
+        }
+
+        /**
+         * 与 用友高级版 的 SHA256Util.getSHA256(str, key) 完全一致：
+         * 用 key 作种子生成 16 字节盐 → Base64(去换行) → 拼到明文尾部 → SHA-256 → 小写十六进制
+         */
+        private String sha256WithSalt(String str, String key) throws Exception {
+            byte[] salt = new byte[16];
+            SecureRandom random = SecureRandom.getInstance("SHA1PRNG");
+            random.setSeed(key.getBytes(StandardCharsets.UTF_8));
+            random.nextBytes(salt);
+            String saltString = Base64.encodeBase64String(salt).replaceAll("\r|\n", "");
+
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest((str + saltString).getBytes(StandardCharsets.UTF_8));
+
+            StringBuilder hex = new StringBuilder();
+            for (byte b : digest) {
+                String h = Integer.toHexString(b & 0xFF);
+                if (h.length() == 1) {
+                    hex.append('0');
+                }
+                hex.append(h);
+            }
+            return hex.toString();
+        }
+
+        /** RSA 分块大小：2048 位密钥 + OAEP-SHA256，与 test 项目 Encryption.pubEncrypt 保持一致 */
+        private static final int RSA_MAX_ENCRYPT_BLOCK = 117;
+
+        private String pubEncrypt(String pubKey, String src) throws Exception {
+            byte[] keyBytes = Base64.decodeBase64(pubKey);
+            PublicKey publicKey = KeyFactory.getInstance("RSA")
+                    .generatePublic(new X509EncodedKeySpec(keyBytes));
+
+            Cipher cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+            cipher.init(Cipher.ENCRYPT_MODE, publicKey,
+                    new OAEPParameterSpec("SHA-256", "MGF1", new MGF1ParameterSpec("SHA-256"), PSource.PSpecified.DEFAULT));
+
+            byte[] data = src.getBytes(StandardCharsets.UTF_8);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            int offset = 0;
+            while (offset < data.length) {
+                int len = Math.min(RSA_MAX_ENCRYPT_BLOCK, data.length - offset);
+                out.write(cipher.doFinal(data, offset, len));
+                offset += len;
+            }
+            return Base64.encodeBase64String(out.toByteArray());
+        }
+
     }
 }
